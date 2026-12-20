@@ -131,6 +131,19 @@ class Actor:
     ) -> None:
         target = self if actor is None else actor
         self._runtime.register_when_be_clicked(self, callback, target)
+    
+    def register_when_get_signal(
+        self,
+        signal: str,
+        callback: Callable[[], Any],
+    ) -> None:
+        self._runtime.register_when_get_signal(self, signal, callback)
+        
+    def send_signal(
+        self,
+        signal: str,
+    ) -> None:
+        self._runtime.emit_signal(signal)
 
 
 class Runtime:
@@ -147,7 +160,8 @@ class Runtime:
         self._actors: dict[tuple[int, str], Actor] = {}
         self._start_events: list[tuple[Actor, Callable[[], Any]]] = []
         self._condition_events: list[_ConditionEvent] = []
-        self._click_events: dict[tuple[int, str], list[Callable[[], Any]]] = {}
+        self._click_events: dict[tuple[int, str], list[tuple[Actor, Callable[[], Any]]]] = {}
+        self._signal_events: dict[str, list[tuple[Actor, Callable[[], Any]]]] = {}
         self._threads: list[threading.Thread] = []
         self._errors: list[BaseException] = []
         self._lock = threading.RLock()
@@ -278,13 +292,29 @@ class Runtime:
         if isinstance(target, str):
             target = self.get_actor(target, screen=owner.screen)
         key = (target.screen, target.name)
-        self._click_events.setdefault(key, []).append(callback)
+        self._click_events.setdefault(key, []).append((owner, callback))
 
     def emit_click(self, actor: Actor | str, screen: int = 0) -> None:
         if isinstance(actor, str):
             actor = self.get_actor(actor, screen=screen)
-        for callback in tuple(self._click_events.get((actor.screen, actor.name), ())):
-            self._spawn(callback)
+        for owner, callback in tuple(self._click_events.get((actor.screen, actor.name), ())):
+            self._spawn(owner, callback)
+
+    def register_when_get_signal(
+        self,
+        owner: Actor,
+        signal: str,
+        callback: Callable[[], Any],
+    ) -> None:
+        self._validate_callback(callback)
+        self._signal_events.setdefault(signal, []).append((owner, callback))
+        
+    def emit_signal(
+        self,
+        signal: str,
+    ) -> None:
+        for owner, callback in tuple(self._signal_events.get(signal, ())):
+            self._spawn(owner, callback)
 
     def start(self) -> None:
         """Fire green-flag/start events once."""
@@ -292,8 +322,8 @@ class Runtime:
             return
         self._started = True
         self._stop_event.clear()
-        for _owner, callback in tuple(self._start_events):
-            self._spawn(callback)
+        for owner, callback in tuple(self._start_events):
+            self._spawn(owner, callback)
 
     def tick(self) -> None:
         """Poll conditional hat blocks once, using False -> True edge triggering."""
@@ -305,7 +335,7 @@ class Runtime:
                 continue
 
             if current and not event.last_value:
-                self._spawn(event.callback)
+                self._spawn(event.owner, event.callback)
             event.last_value = current
 
     def run_forever(self, fps: float = 60.0) -> None:
@@ -326,13 +356,14 @@ class Runtime:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._started = False
 
     @property
     def errors(self) -> tuple[BaseException, ...]:
         return tuple(self._errors)
 
     # ---------- task dispatch ----------
-    def _spawn(self, callback: Callable[[], Any]) -> None:
+    def _spawn(self, owner: Actor, callback: Callable[[], Any]) -> None:
         thread = threading.Thread(
             target=self._safe_call,
             args=(callback,),
