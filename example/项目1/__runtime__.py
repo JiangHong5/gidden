@@ -368,7 +368,7 @@ class Runtime:
             target=self._safe_call,
             args=(callback,),
             daemon=True,
-            name=f"kitten:{getattr(callback, '__name__', 'event')}",
+            name=f"gidden:{getattr(callback, '__name__', 'event')}",
         )
         self._threads.append(thread)
         thread.start()
