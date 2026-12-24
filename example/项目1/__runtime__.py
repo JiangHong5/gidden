@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import threading
 import time
 import traceback
@@ -59,6 +59,37 @@ class _ConditionEvent:
     condition: Callable[[], Any]
     last_value: bool = False
 
+@dataclass(eq=False)
+class ScriptTask:
+    owner: Actor
+    callback: Callable[[], Any]
+
+    thread: threading.Thread | None = field(
+        default=None, init=False
+    )
+
+    cancelled: threading.Event = field(
+        default_factory=threading.Event,
+        init=False
+    )
+
+    finished: threading.Event = field(
+        default_factory=threading.Event,
+        init=False
+    )
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        return self.finished.wait(timeout)
+
+    @property
+    def is_running(self) -> bool:
+        return (
+            self.thread is not None
+            and self.thread.is_alive()
+        )
 
 class Actor:
     """A runtime actor. Generated actor scripts register events on this object."""
@@ -162,7 +193,7 @@ class Runtime:
         self._condition_events: list[_ConditionEvent] = []
         self._click_events: dict[tuple[int, str], list[tuple[Actor, Callable[[], Any]]]] = {}
         self._signal_events: dict[str, list[tuple[Actor, Callable[[], Any]]]] = {}
-        self._threads: list[threading.Thread] = []
+        self._tasks: list[ScriptTask] = []
         self._errors: list[BaseException] = []
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -363,21 +394,38 @@ class Runtime:
         return tuple(self._errors)
 
     # ---------- task dispatch ----------
-    def _spawn(self, owner: Actor, callback: Callable[[], Any]) -> None:
-        thread = threading.Thread(
+    def _spawn(self, owner: Actor, callback: Callable[[], Any]) -> ScriptTask:
+        task = ScriptTask(owner=owner, callback=callback)
+        task.thread = threading.Thread(
             target=self._safe_call,
-            args=(callback,),
+            args=(task,),
             daemon=True,
-            name=f"gidden:{getattr(callback, '__name__', 'event')}",
+            name=f"gidden:{owner.name}:{getattr(callback, '__name__', 'event')}",
         )
-        self._threads.append(thread)
-        thread.start()
+        with self._lock:
+            self._tasks.append(task)
 
-    def _safe_call(self, callback: Callable[[], Any]) -> None:
+            try:
+                task.thread.start()
+            except BaseException:
+                self._tasks.remove(task)
+                task.finished.set()
+                raise
+
+        return task
+
+    def _safe_call(self, task: ScriptTask) -> None:
         try:
-            callback()
+            if not task.cancelled.is_set():
+                task.callback()
+
         except BaseException as exc:
             self._record_error(exc)
+
+        finally:
+            with self._lock:
+                self._tasks.remove(task)
+                task.finished.set()
 
     def _record_error(self, exc: BaseException) -> None:
         self._errors.append(exc)
@@ -387,6 +435,26 @@ class Runtime:
     def _validate_callback(callback: Callable[[], Any]) -> None:
         if not callable(callback):
             raise TypeError(f"事件回调必须可调用，得到: {callback!r}")
+        
+    @property
+    def tasks(self) -> tuple[ScriptTask, ...]:
+        with self._lock:
+            return tuple(self._tasks)
+
+    def all_tasks_finished(self) -> bool:
+        with self._lock:
+            return not self._tasks
+
+    def cancel_all_tasks(self) -> None:
+        with self._lock:
+            for task in self._tasks:
+                task.cancel()
+
+    def cancel_actor_tasks(self, actor: Actor) -> None:
+        with self._lock:
+            for task in self._tasks:
+                if task.owner is actor:
+                    task.cancel()
 
 
 runtime = Runtime()
