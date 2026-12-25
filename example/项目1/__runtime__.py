@@ -369,7 +369,7 @@ class Runtime:
                 self._spawn(event.owner, event.callback)
             event.last_value = current
 
-    def run_forever(self, fps: float = 60.0) -> None:
+    def run_forever(self, fps: float = 60.0, auto_stop_when_idle: bool = False) -> None:
         """Run the minimal event loop until Ctrl+C or ``stop()``."""
         if fps <= 0:
             raise ValueError("fps 必须大于 0")
@@ -379,6 +379,9 @@ class Runtime:
             while not self._stop_event.is_set():
                 began = time.perf_counter()
                 self.tick()
+                if auto_stop_when_idle and self.all_tasks_finished():
+                    self.stop()
+                    break
                 remaining = interval - (time.perf_counter() - began)
                 if remaining > 0:
                     self._stop_event.wait(remaining)

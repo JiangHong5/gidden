@@ -30,7 +30,7 @@ def load_actor_scripts() -> None:
 
 def main() -> None:
     load_actor_scripts()
-    runtime.run_forever()
+    runtime.run_forever(auto_stop_when_idle=True)
 
 
 if __name__ == "__main__":
